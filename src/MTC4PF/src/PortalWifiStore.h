@@ -56,6 +56,7 @@ public:
 		return read(current, out);
 	}
 
+	bool ready() const { return mounted; }
 	bool testing() const { return trial; }
 	bool canRestore() const
 	{

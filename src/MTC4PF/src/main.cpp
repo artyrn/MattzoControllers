@@ -849,4 +849,10 @@ void loop()
 	transmitIRCommandsRoutine();
 	setLights();
 	sendBatteryLevel2MQTT();
+
+	bool stopped = true;
+	for (int i = 0; i < NUM_LOCOS; ++i)
+		if (myLocos[i]._currentTrainSpeed != 0 || myLocos[i]._targetTrainSpeed != 0)
+			stopped = false;
+	recoveryPortal.serveStation(stopped, mqttClient.connected());
 }
