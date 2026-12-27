@@ -29,6 +29,9 @@ void checkWifi();
 void setupMattzoController(bool addMattzoControllerIdToHostname);
 // A null SSID configures the hostname but defers WiFi.begin to the application.
 void setupMattzoController(bool addMattzoControllerIdToHostname, const char *ssid, const char *password);
+// Call before the first loop or after disconnecting. PubSubClient borrows
+// the host pointer: use permanent storage. Empty host disables new attempts.
+void setMattzoMqttBroker(const char *host, uint16_t port);
 void loopMattzoController();
 void loopMattzoController(void (*onLinkLoss)());
 

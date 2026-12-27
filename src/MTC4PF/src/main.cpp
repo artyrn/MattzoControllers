@@ -134,7 +134,9 @@ void setup()
 	for (int i = 0; i < NUM_LOCOS; i++) {
 		setTrainSpeed(0, i);
 	}
-	recoveryPortal.begin();
+	recoveryPortal.begin(MQTT_BROKER_IP, MQTT_BROKER_PORT);
+	const auto &broker = recoveryPortal.broker();
+	setMattzoMqttBroker(broker.host, broker.port);
 }
 
 int getMattzoLocoIndexByLocoAddress(int locoAddress)
@@ -835,6 +837,19 @@ void loop()
 		transmitIRCommandsRoutine();
 		setLights();
 		return;
+	}
+	// A change is staged only via the stopped LAN listener or the locked AP.
+	// Consume it before any reconnect, including the first loop after AP exit.
+	if (recoveryPortal.takeBrokerChange()) {
+		// Do not carry motion commands across brokers. Disconnect cleanly
+		// rather than deliberately triggering the previous broker's will.
+		stopOnLinkLoss();
+		for (int i = 0; i < NUM_LOCOS; ++i)
+			requireZero[i] = true;
+		if (mqttClient.connected())
+			mqttClient.disconnect();
+		const auto &broker = recoveryPortal.broker();
+		setMattzoMqttBroker(broker.host, broker.port);
 	}
 	loopMattzoController(stopOnLinkLoss);
 	// Recheck after MQTT callbacks and OTA, before applying any speed change.

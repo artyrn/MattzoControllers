@@ -5,13 +5,26 @@
 #include <DNSServer.h>
 #include "PortalWifiStore.h"
 #include "PortalAdmin.h"
+#include "PortalMqttStore.h"
 
 // Never handle a station request with recovery privileges.
 class RecoveryPortal {
 public:
-	void begin()
+	const PortalMqttStore::Endpoint &broker() const { return endpoint; }
+
+	bool takeBrokerChange()
+	{
+		const bool changed = brokerChanged;
+		brokerChanged = false;
+		return changed;
+	}
+
+	void begin(const char *defaultBroker = nullptr, int defaultPort = 0)
 	{
 		existing = store.load(network);
+		brokerSource = PortalMqttStore::load(store.ready(), defaultBroker, defaultPort, endpoint);
+		if (brokerSource == PortalMqttStore::Source::Invalid)
+			Serial.println(F("MQTT: no usable endpoint; configure in web UI."));
 		hasAdmin = store.ready() && admin.load();
 		hasNetwork = existing && hasAdmin;
 		if (existing && !hasAdmin)
@@ -36,6 +49,7 @@ public:
 		web.on("/", HTTP_GET, [this]() { handlePage(true); });
 		web.on("/scan", HTTP_POST, [this]() { scan(); });
 		web.on("/preview", HTTP_POST, [this]() { preview(); });
+		web.on("/mqtt", HTTP_POST, [this]() { previewBroker(); });
 		web.on("/save", HTTP_POST, [this]() { confirm(false); });
 		web.on("/restore", HTTP_POST, [this]() { confirm(true); });
 		web.onNotFound([this]() { handlePage(false); });
@@ -169,6 +183,13 @@ public:
 private:
 	bool paused = false;
 	bool mqttOnline = false;
+	using Endpoint = PortalMqttStore::Endpoint;
+	using Source = PortalMqttStore::Source;
+	Endpoint endpoint = {};
+	Endpoint draftBroker = {};
+	Source brokerSource = Source::Invalid;
+	bool brokerOnly = false;
+	bool brokerChanged = false;
 	IPAddress stationIP{0, 0, 0, 0};
 	PortalAdmin admin;
 	PortalAdmin::Record draftAdmin = {};
@@ -464,6 +485,8 @@ private:
 	void discardPreview()
 	{
 		pending = false;
+		brokerOnly = false;
+		draftBroker = {};
 		confirmation[0] = 0;
 		draft = {};
 		draftAdmin = {};
@@ -503,6 +526,58 @@ private:
 		web.send(303, "text/plain", "Scanning");
 	}
 
+	static void address(String &html, const Endpoint &value)
+	{
+		escape(html, value.host);
+		html += ':';
+		html += String(unsigned(value.port));
+	}
+
+	void brokerFields(String &html)
+	{
+		html += F("<h2>Брокер MQTT</h2>");
+		if (brokerSource == Source::Invalid)
+			html += F("<p>Адрес не задан или повреждён. До настройки MQTT отключён.</p>");
+		else if (brokerSource == Source::Firmware)
+			html += F("<small>Сейчас используются настройки прошивки.</small>");
+		html += F("<label for=broker>Адрес брокера</label>"
+			"<input id=broker name=broker maxlength=63 autocapitalize=none spellcheck=false "
+			"placeholder='IPv4 или имя хоста' required value='");
+		escape(html, endpoint.host);
+		html += F("'><label for=port>Порт MQTT</label>"
+			"<input id=port name=port type=number inputmode=numeric min=1 max=65535 required value='");
+		html += String(endpoint.port ? unsigned(endpoint.port) : 1883U);
+		html += F("'>");
+	}
+
+	bool parseBroker()
+	{
+		if (!PortalMqttStore::parse(web.arg("broker"), web.arg("port"), draftBroker)) {
+			error(400, F("Укажите IPv4 или имя хоста до 63 символов без схемы и пути. Порт — от 1 до 65535."));
+			return false;
+		}
+		return true;
+	}
+
+	void previewBroker()
+	{
+		if (!authorizedPost())
+			return;
+		discardPreview();
+		if (!hasAdmin || !store.ready()) {
+			error(409, F("Сначала завершите начальную настройку."));
+			return;
+		}
+		if (!parseBroker())
+			return;
+		if (draftBroker.same(endpoint) && brokerSource == Source::Saved) {
+			error(409, F("Этот адрес и порт уже сохранены."));
+			return;
+		}
+		brokerOnly = true;
+		showPreview();
+	}
+
 	void preview()
 	{
 		if (!authorizedPost())
@@ -538,6 +613,9 @@ private:
 			error(400, F("Нужно имя сети от 1 до 32 байт и пароль от 8 до 63 байт либо 64 шестнадцатеричные цифры."));
 			return;
 		}
+		if (active && !hasAdmin && (web.arg("broker").length() || web.arg("port").length()) &&
+			!parseBroker())
+			return;
 		if (change) {
 			const String &first = web.arg("admin");
 			const String &second = web.arg("repeat");
@@ -555,6 +633,11 @@ private:
 		keepWifi = keep;
 		updateAdmin = change;
 		draft = next;
+		showPreview();
+	}
+
+	void showPreview()
+	{
 		pending = true;
 		previewAt = millis();
 		makeToken(confirmation);
@@ -565,7 +648,9 @@ private:
 		}
 		String html = head();
 		html += F("<h1>Проверьте настройки</h1>");
-		if (keepWifi) {
+		if (brokerOnly) {
+			html += F("<p>Сеть Wi-Fi и пароль администратора останутся прежними.</p>");
+		} else if (keepWifi) {
 			html += F("<p>Оставить сохранённую сеть <strong><bdi>");
 			escape(html, network.ssid);
 			html += F("</bdi></strong> без изменений.</p>");
@@ -576,11 +661,24 @@ private:
 		}
 		if (updateAdmin)
 			html += F("<p>Установить новый пароль администратора.</p>");
-		html += F("<p>Если подключиться не удастся, через 30 секунд снова откроется точка доступа.</p>");
+		if (draftBroker.port) {
+			html += F("<p>Брокер MQTT: ");
+			if (endpoint.port && !draftBroker.same(endpoint)) {
+				address(html, endpoint);
+				html += F(" → ");
+			}
+			html += F("<strong>");
+			address(html, draftBroker);
+			html += F("</strong></p><p>Доступность брокера не проверяется. Если он недоступен, исправьте адрес или порт через браузер.</p>");
+			if (brokerOnly && !draftBroker.same(endpoint))
+				html += F("<p>После смены брокера перед движением отправьте из Rocrail скорость 0.</p>");
+		}
+		if (!brokerOnly)
+			html += F("<p>Если сеть недоступна, через 30 секунд вновь откроется точка доступа.</p>");
 		post(html, "/save");
 		hidden(html, "confirm", confirmation);
-		html += F("<button>Сохранить и перезапустить</button></form>"
-			"<p><a href='/'>Вернуться без сохранения</a></p>");
+		html += brokerOnly ? F("<button class=primary>Применить MQTT</button>") : F("<button class=primary>Сохранить и перезапустить</button>");
+		html += F("</form><p><a href='/'>Вернуться без сохранения</a></p>");
 		sendHtml(200, html);
 	}
 
@@ -595,7 +693,7 @@ private:
 			}
 		} else if (!pending || uint32_t(millis() - previewAt) >= 120000U ||
 			!confirmation[0] || web.arg("confirm") != confirmation) {
-			error(409, F("Подтверждение устарело. Выберите сеть заново."));
+			error(409, F("Подтверждение устарело. Проверьте настройки заново."));
 			return;
 		}
 		// The STA can reconnect while an HTTP request is being parsed.
@@ -603,10 +701,35 @@ private:
 			web.send(403, "text/plain", "Forbidden");
 			return;
 		}
+		if (!restore && brokerOnly) {
+			if (!hasAdmin || !store.ready() || !PortalMqttStore::save(draftBroker)) {
+				discardPreview();
+				error(500, F("Ошибка LittleFS. Прежний адрес MQTT оставлен без изменений."));
+				return;
+			}
+			brokerChanged = !endpoint.same(draftBroker);
+			endpoint = draftBroker;
+			brokerSource = Source::Saved;
+			if (brokerChanged)
+				mqttOnline = false;
+			discardPreview();
+			Serial.printf("MQTT: saved %s:%u\n", endpoint.host, unsigned(endpoint.port));
+			redirectHome();
+			return;
+		}
 		// On a blank board stage() initializes the FS. If the subsequent
 		// admin write fails, the boot gate still prevents station access.
 		const bool passwordOnly = keepWifi;
 		bool ok = restore ? store.restore() : (passwordOnly || store.stage(draft));
+		if (ok && !restore && draftBroker.port) {
+			ok = PortalMqttStore::save(draftBroker);
+			if (ok) {
+				endpoint = draftBroker;
+				brokerSource = Source::Saved;
+			} else {
+				Serial.println(F("LFS: MQTT save failed."));
+			}
+		}
 		if (ok && !restore && updateAdmin) {
 			ok = admin.save(draftAdmin);
 			if (!ok)
@@ -614,13 +737,13 @@ private:
 		}
 		discardPreview();
 		if (!ok) {
-			if (passwordOnly)
+			if (passwordOnly && hasAdmin)
 				error(500, F("Ошибка записи пароля. Сохранённая сеть не менялась. Проверьте LittleFS через USB."));
 			else
-				error(500, F("Ошибка LittleFS. Контроллер не перезапущен. Пробная сеть могла быть записана. Проверьте строки LFS: через USB."));
+				error(500, F("Ошибка LittleFS. Контроллер не перезапущен. Часть настроек могла быть записана. Проверьте строки LFS: через USB."));
 			return;
 		}
-		if (passwordOnly)
+		if (passwordOnly && hasAdmin)
 			Serial.println(F("Web: admin saved; WiFi record unchanged."));
 		endSession();
 		restartPending = true;
@@ -726,9 +849,11 @@ private:
 			html += stationIP.toString();
 			html += F("<br>MQTT: ");
 			html += mqttOnline ? F("подключён") : F("нет связи");
+			if (!mqttOnline && endpoint.port)
+				html += F(" · <a href='/'>Обновить статус</a>");
 			html += F("</p>");
 			post(html, "/logout");
-			html += F("<button>Выйти</button></form><h2>Сменить Wi-Fi</h2>"
+			html += F("<button>Выйти</button></form>"
 				"<p>Локальный HTTP без шифрования. Настраивайте только в доверенной сети. "
 				"Во время движения веб-интерфейс приостанавливается.</p>");
 		} else {
@@ -739,14 +864,20 @@ private:
 				html += F("<p>Новая сеть пока недоступна. Проверьте имя и пароль.</p>");
 			else if (hasNetwork)
 				html += F("<p>Домашняя сеть недоступна. Попытки подключения продолжаются.</p>");
-			html += F("<p><small>Пароль точки общедоступен. Любой подключившийся может сменить сеть "
-				"и пароль администратора. Настраивайте в доверенном месте.</small></p>");
+			html += F("<p><small>Пароль точки общедоступен. Любой подключившийся может сменить сеть, "
+				"пароль администратора и брокер MQTT. Настраивайте в доверенном месте.</small></p>");
 		}
 		if (scanning) {
 			html += F("<p>Идёт поиск сетей…</p><a href='/'>Обновить</a>");
 			sendHtml(200, html);
 			return;
 		}
+		if (hasAdmin) {
+			post(html, "/mqtt");
+			brokerFields(html);
+			html += F("<button class=primary>Проверить адрес и порт</button></form>");
+		}
+		html += active ? F("<h2>Домашняя сеть</h2>") : F("<h2>Сменить Wi-Fi</h2>");
 		if (active) {
 			post(html, "/scan");
 			html += scanned ? F("<button>Обновить список сетей</button>") : F("<button>Найти сети</button>");
@@ -793,8 +924,10 @@ private:
 			"<input id=manual name=manual maxlength=32 autocapitalize=none spellcheck=false>"
 			"<label for=key>Пароль Wi-Fi</label>"
 			"<input id=key name=key type=password autocomplete=new-password minlength=8 maxlength=64>");
-		if (active && !hasAdmin)
+		if (active && !hasAdmin) {
+			brokerFields(html);
 			passwordFields(html);
+		}
 		html += F("<button class=primary>Проверить настройки</button></form>");
 		if (active && hasAdmin) {
 			post(html, "/preview");

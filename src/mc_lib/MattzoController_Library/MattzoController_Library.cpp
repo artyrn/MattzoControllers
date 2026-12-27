@@ -202,10 +202,21 @@ unsigned long lastMQTTConnectionAttempt = 0;
 // Controller must implement this function
 void mqttCallback(char *topic, byte *payload, unsigned int length);
 
+static const char *mqttServerHost = nullptr;
+static uint16_t mqttServerPort = 0;
+
+void setMattzoMqttBroker(const char *host, uint16_t port)
+{
+	mqttServerHost = host;
+	mqttServerPort = port;
+	if (host && *host && port)
+		mqttClient.setServer(host, port);
+}
+
 // Setup mqtt parameters
 void setupMQTT()
 {
-	mqttClient.setServer(MQTT_BROKER_IP, MQTT_BROKER_PORT);
+	setMattzoMqttBroker(MQTT_BROKER_IP, MQTT_BROKER_PORT);
 	mqttClient.setCallback(mqttCallback);
 	mqttClient.setBufferSize(2048);
 	mqttClient.setKeepAlive(MQTT_KEEP_ALIVE_INTERVAL);
@@ -214,8 +225,10 @@ void setupMQTT()
 // Check mqtt connection and initiate reconnection if required
 void reconnectMQTT()
 {
+	if (!mqttServerHost || !*mqttServerHost || !mqttServerPort)
+		return;
 	if (!mqttClient.connected() && (millis() - lastMQTTConnectionAttempt >= MQTT_CONNECTION_INTERVAL)) {
-		mcLog("(Re)connecting to MQTT " + String(MQTT_BROKER_IP) + "...");
+		mcLog("(Re)connecting to MQTT " + String(mqttServerHost) + ":" + String(mqttServerPort) + "...");
 
 		String lastWillMessage;
 		if (TRIGGER_EBREAK_UPON_DISCONNECT) {
