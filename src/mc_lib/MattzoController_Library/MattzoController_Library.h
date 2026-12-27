@@ -28,6 +28,7 @@ void checkWifi();
 
 void setupMattzoController(bool addMattzoControllerIdToHostname);
 void loopMattzoController();
+void loopMattzoController(void (*onLinkLoss)());
 
 void mqttConnected(); // should be main.c
 

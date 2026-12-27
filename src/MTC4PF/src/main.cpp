@@ -9,6 +9,7 @@
 // ******************************************
 // TARGET-PLATTFORM for this sketch: ESP-8266
 // ******************************************
+#include <ESP8266WiFi.h>
 #include "MTC.h"
 #include "MTC4PF.h"
 
@@ -134,7 +135,82 @@ int getMattzoLocoIndexByLocoAddress(int locoAddress)
 	return -1;
 }
 
-void mqttConnected() {}
+// Session state is independent of Rocrail's global emergency brake.
+static bool controlLinkUp = false;
+static bool requireZero[NUM_LOCOS] = {};
+
+static void stopOnLinkLoss()
+{
+	if (!controlLinkUp)
+		return;
+	controlLinkUp = false;
+
+	// Cut wired traction before logging, light events or any IR transmissions.
+	// Never touch a disabled port: it can be a lamp or an unrelated GPIO.
+	for (int i = 0; i < NUM_MOTORSHIELDS; ++i) {
+		auto &shield = myMattzoMotorShields[i];
+		switch (shield._motorShieldType) {
+		case MotorShieldType::L9110:
+			if (shield._configMotorA) {
+				analogWrite(shield._in1, 0);
+				analogWrite(shield._in2, 0);
+			}
+			if (shield._configMotorB) {
+				analogWrite(shield._in3, 0);
+				analogWrite(shield._in4, 0);
+			}
+			break;
+		case MotorShieldType::L298N:
+			if (shield._configMotorA)
+				analogWrite(shield._L298N_enA, 0);
+			if (shield._configMotorB)
+				analogWrite(shield._L298N_enB, 0);
+			break;
+		case MotorShieldType::LEGO_IR_8884:
+			if (shield._configMotorA)
+				shield.pfPowerLevelRed = MattzoPowerFunctionsPwm::BRAKE;
+			if (shield._configMotorB)
+				shield.pfPowerLevelBlue = MattzoPowerFunctionsPwm::BRAKE;
+			break;
+		default:
+			break;
+		}
+	}
+
+	for (int i = 0; i < NUM_LOCOS; ++i) {
+		auto &loco = myLocos[i];
+		requireZero[i] = true;
+		loco.setTargetTrainSpeed(0);
+		bool moving = loco._currentTrainSpeed != 0;
+		loco._currentTrainSpeed = 0;
+		if (moving)
+			lightEvent(LightEventType::STOP, i);
+	}
+	for (int i = 0; i < NUM_MOTORSHIELDS; ++i) {
+		if (myMattzoMotorShields[i]._motorShieldType == MotorShieldType::LEGO_IR_8884)
+			transmitIRCommandsImmediate(i);
+	}
+	mcLog("Control link lost. Motors stopped; send V=0 before driving again.");
+}
+
+void mqttConnected()
+{
+	controlLinkUp = true;
+}
+
+static bool acceptSpeedCommand(int locoIndex, int speed, int maxSpeed)
+{
+	if (!controlLinkUp || maxSpeed <= 0 || speed < 0 || speed > maxSpeed)
+		return false;
+	// A reconnect, 'go' or a single replayed speed must not restart a train.
+	// Require a zero command for this address before accepting motion again.
+	if (requireZero[locoIndex]) {
+		if (speed != 0)
+			return false;
+		requireZero[locoIndex] = false;
+	}
+	return !ebreak || speed == 0;
+}
 
 void mqttCallback(char *topic, byte *payload, unsigned int length)
 {
@@ -226,6 +302,9 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 			return;
 		}
 		mcLog2("V_max: " + String(rr_vmax), LOG_DEBUG);
+
+		if (!acceptSpeedCommand(locoIndex, rr_v, rr_vmax))
+			return;
 
 		// set target train speed
 		loco.setTargetTrainSpeed(rr_v * dir);
@@ -703,8 +782,15 @@ void sendBatteryLevel2MQTT()
 
 void loop()
 {
-	loopMattzoController();
-	accelerateTrainSpeed();
+	loopMattzoController(stopOnLinkLoss);
+	// Recheck after MQTT callbacks and OTA, before applying any speed change.
+	if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+		// A brief WiFi outage need not close the existing TCP connection.
+		controlLinkUp = true;
+		accelerateTrainSpeed();
+	} else {
+		stopOnLinkLoss();
+	}
 	transmitIRCommandsRoutine();
 	setLights();
 	sendBatteryLevel2MQTT();

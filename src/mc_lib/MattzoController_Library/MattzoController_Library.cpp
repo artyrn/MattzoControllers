@@ -322,15 +322,28 @@ void setupMattzoController(bool addMattzoControllerIdToHostname)
 
 void loopMattzoController()
 {
+	loopMattzoController(nullptr);
+}
+
+void loopMattzoController(void (*onLinkLoss)())
+{
 	checkWifi();
 	if (WiFi.status() == WL_CONNECTED) {
 		if (!mqttClient.connected()) {
+			// A connect attempt may block or succeed in this same iteration.
+			if (onLinkLoss)
+				onLinkLoss();
 			reconnectMQTT();
 		}
 		if (mqttClient.connected()) {
-			mqttClient.loop();
+			if (!mqttClient.loop() && onLinkLoss)
+				onLinkLoss();
+		} else if (onLinkLoss) {
+			onLinkLoss();
 		}
 		ArduinoOTA.handle();
+	} else if (onLinkLoss) {
+		onLinkLoss();
 	}
 	updateStatusLED();
 }
