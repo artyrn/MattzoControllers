@@ -10,6 +10,7 @@
 // TARGET-PLATTFORM for this sketch: ESP-8266
 // ******************************************
 #include <ESP8266WiFi.h>
+#include "RecoveryPortal.h"
 #include "MTC.h"
 #include "MTC4PF.h"
 
@@ -29,6 +30,8 @@
 #ifndef SEND_ZERO_TO_ROCRAIL_ON_RECONNECT
 #define SEND_ZERO_TO_ROCRAIL_ON_RECONNECT false
 #endif
+
+static RecoveryPortal recoveryPortal;
 
 // Array of loco classes
 class MattzoLoco myLocos[NUM_LOCOS];
@@ -94,6 +97,7 @@ void setup()
 	}
 
 	// load config from EEPROM, initialize Wifi, MQTT etc.
+	WiFi.persistent(false);
 	setupMattzoController(false);
 
 	// initialize train light output pins
@@ -129,6 +133,7 @@ void setup()
 	for (int i = 0; i < NUM_LOCOS; i++) {
 		setTrainSpeed(0, i);
 	}
+	recoveryPortal.begin(WIFI_SSID);
 }
 
 int getMattzoLocoIndexByLocoAddress(int locoAddress)
@@ -822,6 +827,14 @@ void sendBatteryLevel2MQTT()
 
 void loop()
 {
+	// Stop before any AP operation or HTTP request, not after the 30 s timeout.
+	if (WiFi.status() != WL_CONNECTED)
+		stopOnLinkLoss();
+	if (recoveryPortal.poll()) {
+		transmitIRCommandsRoutine();
+		setLights();
+		return;
+	}
 	loopMattzoController(stopOnLinkLoss);
 	// Recheck after MQTT callbacks and OTA, before applying any speed change.
 	if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
