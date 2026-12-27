@@ -24,6 +24,12 @@
 #define STOP_IMMEDIATELY true
 #endif
 
+// Optional in controller_config.h: set true only when each locoName is
+// the exact Rocrail ID. This does not change the local zero-speed interlock.
+#ifndef SEND_ZERO_TO_ROCRAIL_ON_RECONNECT
+#define SEND_ZERO_TO_ROCRAIL_ON_RECONNECT false
+#endif
+
 // Array of loco classes
 class MattzoLoco myLocos[NUM_LOCOS];
 // Array of motor shield classes
@@ -138,12 +144,14 @@ int getMattzoLocoIndexByLocoAddress(int locoAddress)
 // Session state is independent of Rocrail's global emergency brake.
 static bool controlLinkUp = false;
 static bool requireZero[NUM_LOCOS] = {};
+static bool zeroSyncPending = false;
 
 static void stopOnLinkLoss()
 {
 	if (!controlLinkUp)
 		return;
 	controlLinkUp = false;
+	zeroSyncPending = SEND_ZERO_TO_ROCRAIL_ON_RECONNECT;
 
 	// Cut wired traction before logging, light events or any IR transmissions.
 	// Never touch a disabled port: it can be a lamp or an unrelated GPIO.
@@ -198,6 +206,38 @@ void mqttConnected()
 	controlLinkUp = true;
 }
 
+// Run outside the callback, after the command subscription is restored.
+// One attempt per affected loco per outage. Never send a delayed stop
+// after a valid V=0 has already cleared that loco's interlock.
+static void syncZeroAfterReconnect()
+{
+	if (!zeroSyncPending)
+		return;
+	zeroSyncPending = false;
+	for (int i = 0; i < NUM_LOCOS; ++i) {
+		if (!requireZero[i])
+			continue;
+
+		const String &id = myLocos[i]._locoName;
+		if (!id.length()) {
+			mcLog("Cannot request V=0: empty Rocrail ID.");
+			continue;
+		}
+		XMLPrinter xml(nullptr, true);
+		xml.OpenElement("lc");
+		xml.PushAttribute("id", id.c_str());
+		xml.PushAttribute("V", 0);
+		xml.CloseElement();
+
+		// Publishing is not an acknowledgement. Only an incoming speed
+		// command for this address can release the local interlock.
+		if (mqttClient.publish("rocrail/service/client", xml.CStr(), false))
+			mcLog(String("Requested Rocrail V=0 for ") + id);
+		else
+			mcLog(String("Failed to publish Rocrail V=0 for ") + id);
+	}
+}
+
 static bool acceptSpeedCommand(int locoIndex, int speed, int maxSpeed)
 {
 	if (!controlLinkUp || maxSpeed <= 0 || speed < 0 || speed > maxSpeed)
@@ -244,7 +284,7 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 
 		// query id attribute. This is the loco id.
 		// The id is a mandatory field. If not found, the message is discarded.
-		// Nevertheless, the id has no effect on the controller behaviour. Only the "addr" attribute is relevant for checking if the message is for this controller - see below.
+		// Incoming speeds use addr; outgoing reconnect requests use the configured locoName.
 		if (element->QueryStringAttribute("id", &rr_id) != XML_SUCCESS) {
 			mcLog2("id attribute not found or wrong type.", LOG_WARNING);
 			return;
@@ -787,6 +827,7 @@ void loop()
 	if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
 		// A brief WiFi outage need not close the existing TCP connection.
 		controlLinkUp = true;
+		syncZeroAfterReconnect();
 		accelerateTrainSpeed();
 	} else {
 		stopOnLinkLoss();
