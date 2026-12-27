@@ -28,11 +28,19 @@ class MattzoLoco myLocos[NUM_LOCOS];
 // Array of motor shield classes
 class MattzoMotorShield myMattzoMotorShields[NUM_MOTORSHIELDS];
 
-// Power functions objects for LEGO IR Receiver 8884
-MattzoPowerFunctions powerFunctions0(IR_LED_PIN, 0);
-MattzoPowerFunctions powerFunctions1(IR_LED_PIN, 1);
-MattzoPowerFunctions powerFunctions2(IR_LED_PIN, 2);
-MattzoPowerFunctions powerFunctions3(IR_LED_PIN, 3);
+// The constructor drives IR_LED_PIN. Do not run it before setup or for wired shields.
+// Keep a separate toggle bit for each of the four LEGO channels.
+static MattzoPowerFunctions *irTransmitterFor(const MattzoMotorShield &shield)
+{
+	if (shield._motorShieldType != MotorShieldType::LEGO_IR_8884 ||
+		shield._irChannel < 0 || shield._irChannel > 3)
+		return nullptr;
+
+	static MattzoPowerFunctions channels[] = {
+		{IR_LED_PIN, 0}, {IR_LED_PIN, 1}, {IR_LED_PIN, 2}, {IR_LED_PIN, 3}
+	};
+	return &channels[shield._irChannel];
+}
 
 // Array of train light objects
 struct TrainLight trainLight[NUM_TRAIN_LIGHTS];
@@ -43,8 +51,41 @@ unsigned long lastBatteryLevelMsg = millis(); // Time of the last battery report
 // Global emergency brake flag
 boolean ebreak = false;
 
+// A port with configMotor == 0 can still power a lamp (e.g. V100).
+static bool hasMotorPortLight(int shieldIndex, int portIndex)
+{
+	for (int tl = 0; tl < NUM_TRAIN_LIGHTS; ++tl) {
+		const auto &light = trainLightConfiguration[tl];
+		if (light.trainLightType == TrainLightType::POWER_FUNCTIONS &&
+			light.motorShieldIndex == shieldIndex && light.motorPortIndex == portIndex)
+			return true;
+	}
+	return false;
+}
+
+static void initL9110Port(uint8_t first, uint8_t second)
+{
+	pinMode(first, OUTPUT);
+	digitalWrite(first, LOW);
+	pinMode(second, OUTPUT);
+	digitalWrite(second, LOW);
+}
+
 void setup()
 {
+	// Set wired L9110 outputs low before starting the network.
+	MattzoMotorShieldConfiguration *msConf = getMattzoMotorShieldConfiguration();
+	for (int i = 0; i < NUM_MOTORSHIELDS; ++i) {
+		auto &shield = myMattzoMotorShields[i];
+		shield.initMattzoMotorShield(msConf[i]);
+		if (shield._motorShieldType != MotorShieldType::L9110)
+			continue;
+		if (shield._configMotorA || hasMotorPortLight(i, 0))
+			initL9110Port(shield._in1, shield._in2);
+		if (shield._configMotorB || hasMotorPortLight(i, 1))
+			initL9110Port(shield._in3, shield._in4);
+	}
+
 	// load config from EEPROM, initialize Wifi, MQTT etc.
 	setupMattzoController(false);
 
@@ -63,31 +104,17 @@ void setup()
 		myLocos[i].initMattzoLoco(*(locoConf + i));
 	}
 
-	// load motor shield configuration
-	mcLog2("loading motor shield configuration", LOG_DEBUG);
-	MattzoMotorShieldConfiguration *msConf = getMattzoMotorShieldConfiguration();
-	for (int i = 0; i < NUM_MOTORSHIELDS; i++) {
-		myMattzoMotorShields[i].initMattzoMotorShield(*(msConf + i));
-
-		// initialize pins of directly wired motor shields (if any)
-		switch (myMattzoMotorShields[i]._motorShieldType) {
-		case MotorShieldType::L298N:
-			// initialize motor pins for L298N
-			pinMode(myMattzoMotorShields[i]._L298N_enA, OUTPUT);
-			pinMode(myMattzoMotorShields[i]._L298N_enB, OUTPUT);
-			// fall through!
-		case MotorShieldType::L9110:
-			// initialize motor pins for L298N (continued) and L9110
-			pinMode(myMattzoMotorShields[i]._in1, OUTPUT);
-			pinMode(myMattzoMotorShields[i]._in2, OUTPUT);
-			pinMode(myMattzoMotorShields[i]._in3, OUTPUT);
-			pinMode(myMattzoMotorShields[i]._in4, OUTPUT);
-			break;
-		case MotorShieldType::LEGO_IR_8884:
-			// nothing to do here
-			break;
-		default:;
-		}
+	// Preserve L298N initialization, including both enable pins.
+	for (int i = 0; i < NUM_MOTORSHIELDS; ++i) {
+		const auto &shield = myMattzoMotorShields[i];
+		if (shield._motorShieldType != MotorShieldType::L298N)
+			continue;
+		pinMode(shield._L298N_enA, OUTPUT);
+		pinMode(shield._L298N_enB, OUTPUT);
+		pinMode(shield._in1, OUTPUT);
+		pinMode(shield._in2, OUTPUT);
+		pinMode(shield._in3, OUTPUT);
+		pinMode(shield._in4, OUTPUT);
 	}
 
 	// stop all locos
@@ -404,18 +431,21 @@ void setMotorShieldPower(int motorShieldIndex, int motorPortIndex, int desiredPo
 		}
 		break;
 
-	case MotorShieldType::LEGO_IR_8884:
-		// motor shield type Lego IR Receiver 8884
+	case MotorShieldType::LEGO_IR_8884: {
+		auto *ir = irTransmitterFor(myMattzoMotorShields[motorShieldIndex]);
+		if (!ir)
+			break;
 		irPowerLevel = desiredPower * MAX_IR_POWERVALUE / MAX_ARDUINO_POWER;
 		if (motorPortIndex == 0) {
-			myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed = powerFunctions0.speedToPwm(irPowerLevel);
+			myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed = ir->speedToPwm(irPowerLevel);
 		} else if (motorPortIndex == 1) {
-			myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue = powerFunctions0.speedToPwm(irPowerLevel);
+			myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue = ir->speedToPwm(irPowerLevel);
 		}
 		mcLog("Setting IR channel " + String(myMattzoMotorShields[motorShieldIndex]._irChannel) + " port " + String(motorPortIndex) + " to " + String(irPowerLevel));
 		// Force immediate IR transmission
 		transmitIRCommandsImmediate(motorShieldIndex);
 		break;
+	}
 
 	case MotorShieldType::NONE: // fall through
 	default:
@@ -440,46 +470,18 @@ int transmitIRCommandsImmediate(int nextMotorShieldIndex)
 {
 	for (int i = 0; i < NUM_MOTORSHIELDS; i++) {
 		int motorShieldIndex = (i + nextMotorShieldIndex) % NUM_MOTORSHIELDS;
-		if (myMattzoMotorShields[motorShieldIndex]._motorShieldType == MotorShieldType::LEGO_IR_8884) {
-			// red port
-			if (myMattzoMotorShields[motorShieldIndex]._configMotorA || myMattzoMotorShields[motorShieldIndex]._configMotorB) {
-				if (myMattzoMotorShields[motorShieldIndex]._configMotorA) {
-					// mcLog("Transmitting IR power for motor shield " + String(motorShieldIndex) + ", CH" + String(myMattzoMotorShields[motorShieldIndex]._irChannel) + "/RED...");
-					switch (myMattzoMotorShields[motorShieldIndex]._irChannel) {
-					case 0:
-						powerFunctions0.single_pwm(MattzoPowerFunctionsPort::RED, myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed);
-						break;
-					case 1:
-						powerFunctions1.single_pwm(MattzoPowerFunctionsPort::RED, myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed);
-						break;
-					case 2:
-						powerFunctions2.single_pwm(MattzoPowerFunctionsPort::RED, myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed);
-						break;
-					case 3:
-						powerFunctions3.single_pwm(MattzoPowerFunctionsPort::RED, myMattzoMotorShields[motorShieldIndex].pfPowerLevelRed);
-					}
-				}
-				// blue port
-				if (myMattzoMotorShields[motorShieldIndex]._configMotorB) {
-					// mcLog("Transmitting IR power for motor shield " + String(motorShieldIndex) + ", CH" + String(myMattzoMotorShields[motorShieldIndex]._irChannel) + "/BLUE...");
-					switch (myMattzoMotorShields[motorShieldIndex]._irChannel) {
-					case 0:
-						powerFunctions0.single_pwm(MattzoPowerFunctionsPort::BLUE, myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue);
-						break;
-					case 1:
-						powerFunctions1.single_pwm(MattzoPowerFunctionsPort::BLUE, myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue);
-						break;
-					case 2:
-						powerFunctions2.single_pwm(MattzoPowerFunctionsPort::BLUE, myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue);
-						break;
-					case 3:
-						powerFunctions3.single_pwm(MattzoPowerFunctionsPort::BLUE, myMattzoMotorShields[motorShieldIndex].pfPowerLevelBlue);
-					}
-				}
-				nextMotorShieldIndex = motorShieldIndex + 1;
-				return nextMotorShieldIndex;
-			}
-		}
+		const auto &shield = myMattzoMotorShields[motorShieldIndex];
+		if (!shield._configMotorA && !shield._configMotorB)
+			continue;
+		auto *ir = irTransmitterFor(shield);
+		if (!ir)
+			continue;
+
+		if (shield._configMotorA)
+			ir->single_pwm(MattzoPowerFunctionsPort::RED, shield.pfPowerLevelRed);
+		if (shield._configMotorB)
+			ir->single_pwm(MattzoPowerFunctionsPort::BLUE, shield.pfPowerLevelBlue);
+		return motorShieldIndex + 1;
 	}
 	return nextMotorShieldIndex;
 }
