@@ -98,7 +98,8 @@ void setup()
 
 	// load config from EEPROM, initialize Wifi, MQTT etc.
 	WiFi.persistent(false);
-	setupMattzoController(false);
+	// Defer station startup until all motors have received zero power.
+	setupMattzoController(false, nullptr, nullptr);
 
 	// initialize train light output pins
 	mcLog2("initializing train light pins", LOG_DEBUG);
@@ -133,7 +134,7 @@ void setup()
 	for (int i = 0; i < NUM_LOCOS; i++) {
 		setTrainSpeed(0, i);
 	}
-	recoveryPortal.begin(WIFI_SSID);
+	recoveryPortal.begin();
 }
 
 int getMattzoLocoIndexByLocoAddress(int locoAddress)

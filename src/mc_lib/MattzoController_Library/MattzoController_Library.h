@@ -27,6 +27,8 @@ void reconnectWiFi();
 void checkWifi();
 
 void setupMattzoController(bool addMattzoControllerIdToHostname);
+// A null SSID configures the hostname but defers WiFi.begin to the application.
+void setupMattzoController(bool addMattzoControllerIdToHostname, const char *ssid, const char *password);
 void loopMattzoController();
 void loopMattzoController(void (*onLinkLoss)());
 

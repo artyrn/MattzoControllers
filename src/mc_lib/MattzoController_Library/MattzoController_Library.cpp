@@ -150,7 +150,7 @@ char hostname_char[HOSTNAME_MAX_LENGTH + 1];
 bool lastKnownWifiConnectedStatus = false;
 
 // Setup wifi parameters and initiate connection process
-void setupWifi(bool addMattzoControllerIdToHostname)
+static void setupWifi(bool addMattzoControllerIdToHostname, const char *ssid, const char *password)
 {
 	String hostname_String;
 
@@ -168,8 +168,10 @@ void setupWifi(bool addMattzoControllerIdToHostname)
 		hostname_String = "ESP-xxxxxx";
 	}
 
-	Serial.println("Connecting as " + hostname_String + " to Wifi " + String(WIFI_SSID));
-	WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+	if (ssid && *ssid) {
+		Serial.println("Connecting as " + hostname_String + " to Wifi " + String(ssid));
+		WiFi.begin(ssid, password);
+	}
 }
 
 // Check and monitor wifi connection status changes
@@ -178,7 +180,7 @@ void checkWifi()
 {
 	if (WiFi.status() != WL_CONNECTED && lastKnownWifiConnectedStatus) {
 		lastKnownWifiConnectedStatus = false;
-		Serial.println("Connection to Wifi " + String(WIFI_SSID) + " lost.");
+		Serial.println(F("WiFi connection lost."));
 	} else if (WiFi.status() == WL_CONNECTED && !lastKnownWifiConnectedStatus) {
 		lastKnownWifiConnectedStatus = true;
 		mcLog("Wifi connected. My IP address is " + WiFi.localIP().toString() + ".");
@@ -304,6 +306,11 @@ void mcLog(String msg)
 
 void setupMattzoController(bool addMattzoControllerIdToHostname)
 {
+	setupMattzoController(addMattzoControllerIdToHostname, WIFI_SSID, WIFI_PASSWORD);
+}
+
+void setupMattzoController(bool addMattzoControllerIdToHostname, const char *ssid, const char *password)
+{
 	Serial.begin(115200);
 	Serial.println("");
 	Serial.println("MattzoController booting...");
@@ -313,7 +320,7 @@ void setupMattzoController(bool addMattzoControllerIdToHostname)
 	}
 	randomSeed(ESP.getCycleCount());
 	mattzoControllerId = getMattzoControllerId();
-	setupWifi(addMattzoControllerIdToHostname);
+	setupWifi(addMattzoControllerIdToHostname, ssid, password);
 	setupSysLog();
 	setupMQTT();
 
